@@ -8,11 +8,13 @@ import {
   ChevronRight,
   CircleUserRound,
   Command,
+  Download,
   LayoutDashboard,
   Plus,
   Search,
   SlidersHorizontal,
   Tags,
+  Trash2,
   WalletCards,
   X,
 } from "lucide-react";
@@ -38,7 +40,7 @@ function daysAgo(days: number, hour = 12, minute = 0) {
   return d.toISOString();
 }
 
-const seed: Transaction[] = [
+const legacySeed: Transaction[] = [
   { id: "1", amount: 1499, currency: "INR", kind: "expense", title: "Domain renewal", category: "Domains", date: daysAgo(0, 10, 42) },
   { id: "2", amount: 12, currency: "USD", kind: "expense", title: "VPS server", category: "VPS", date: daysAgo(0, 9, 18) },
   { id: "3", amount: 99, currency: "INR", kind: "expense", title: "Cold coffee", category: "Coffee", date: daysAgo(0, 8, 36) },
@@ -97,20 +99,28 @@ function bestCategory(title: string, categories: string[]) {
 }
 
 export default function Home() {
-  const [transactions, setTransactions] = useState<Transaction[]>(seed);
+  const [transactions, setTransactions] = useState<Transaction[]>([]);
   const [input, setInput] = useState("");
   const [search, setSearch] = useState("");
   const [searchOpen, setSearchOpen] = useState(false);
+  const [filtersOpen, setFiltersOpen] = useState(false);
+  const [kindFilter, setKindFilter] = useState<"all" | Kind>("all");
   const [currency, setCurrency] = useState<"ALL" | Currency>("ALL");
   const [active, setActive] = useState("Overview");
   const [toast, setToast] = useState("");
+  const [lastDeleted, setLastDeleted] = useState<Transaction | null>(null);
   const [ready, setReady] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     const saved = localStorage.getItem("ledger-transactions");
     if (saved) {
-      try { setTransactions(JSON.parse(saved)); } catch {}
+      try {
+        const parsed = JSON.parse(saved) as Transaction[];
+        const isUntouchedDemo = parsed.length === legacySeed.length
+          && parsed.every((transaction) => legacySeed.some((demo) => demo.id === transaction.id));
+        setTransactions(isUntouchedDemo ? [] : parsed);
+      } catch {}
     }
     setReady(true);
   }, []);
@@ -132,8 +142,11 @@ export default function Home() {
   }, []);
 
   const filteredCurrency = useMemo(
-    () => transactions.filter((t) => currency === "ALL" || t.currency === currency),
-    [transactions, currency],
+    () => transactions.filter((t) =>
+      (currency === "ALL" || t.currency === currency)
+      && (kindFilter === "all" || t.kind === kindFilter),
+    ),
+    [transactions, currency, kindFilter],
   );
   const queryResults = useMemo(() => {
     const q = search.toLowerCase().trim();
@@ -167,10 +180,14 @@ export default function Home() {
   const categoryTotals = useMemo(() => {
     const map = new Map<string, { amount: number; currency: Currency }>();
     filteredCurrency.filter((t) => t.kind === "expense" && isThisMonth(t.date)).forEach((t) => {
-      const current = map.get(t.category);
-      map.set(t.category, { amount: (current?.amount || 0) + t.amount, currency: t.currency });
+      const key = `${t.category}::${t.currency}`;
+      const current = map.get(key);
+      map.set(key, { amount: (current?.amount || 0) + t.amount, currency: t.currency });
     });
-    return [...map.entries()].sort((a, b) => b[1].amount - a[1].amount).slice(0, 5);
+    return [...map.entries()]
+      .map(([key, data]) => [key.split("::")[0], data] as [string, { amount: number; currency: Currency }])
+      .sort((a, b) => b[1].amount - a[1].amount)
+      .slice(0, 5);
   }, [filteredCurrency]);
 
   function addTransaction() {
@@ -185,6 +202,7 @@ export default function Home() {
     setTransactions((current) => [tx, ...current]);
     setInput("");
     setToast(`${p.kind === "income" ? "Income" : "Expense"} added · ${fmt(p.amount, p.currency)}`);
+    setLastDeleted(null);
     setTimeout(() => setToast(""), 2800);
     inputRef.current?.focus();
   }
@@ -192,6 +210,44 @@ export default function Home() {
   function selectSuggestion(category: string) {
     const match = input.match(/^([+-]?\s*[$₹]\s*[\d,]+(?:\.\d{1,2})?)\s+/);
     if (match) setInput(`${match[1]} ${category}`);
+  }
+
+  function deleteTransaction(transaction: Transaction) {
+    setTransactions((current) => current.filter((item) => item.id !== transaction.id));
+    setLastDeleted(transaction);
+    setToast(`Deleted ${transaction.title}`);
+    setTimeout(() => {
+      setToast("");
+      setLastDeleted(null);
+    }, 5000);
+  }
+
+  function undoDelete() {
+    if (!lastDeleted) return;
+    setTransactions((current) => [lastDeleted, ...current].sort((a, b) => b.date.localeCompare(a.date)));
+    setToast("Transaction restored");
+    setLastDeleted(null);
+    setTimeout(() => setToast(""), 2200);
+  }
+
+  function exportCsv() {
+    if (!transactions.length) {
+      setToast("Add a transaction before exporting");
+      setTimeout(() => setToast(""), 2200);
+      return;
+    }
+    const escape = (value: string | number) => `"${String(value).replaceAll('"', '""')}"`;
+    const rows = [
+      ["Date", "Type", "Title", "Category", "Amount", "Currency"],
+      ...transactions.map((t) => [t.date, t.kind, t.title, t.category, t.amount, t.currency]),
+    ];
+    const csv = rows.map((row) => row.map(escape).join(",")).join("\n");
+    const url = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" }));
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `ledger-${new Date().toISOString().slice(0, 10)}.csv`;
+    link.click();
+    URL.revokeObjectURL(url);
   }
 
   const visibleTransactions = active === "Transactions" || search ? queryResults : queryResults.slice(0, 6);
@@ -215,9 +271,10 @@ export default function Home() {
         </nav>
         <div className="mt-auto">
           <div className="rounded-xl border border-line bg-panel p-3.5">
-            <div className="mb-2 flex items-center gap-2 text-sm font-semibold"><span className="h-2 w-2 rounded-full bg-lime" />Everything is synced</div>
-            <p className="text-xs leading-5 text-muted">Stored safely on this device.</p>
+            <div className="mb-2 flex items-center gap-2 text-sm font-semibold"><span className="h-2 w-2 rounded-full bg-lime" />Saved on this device</div>
+            <p className="text-xs leading-5 text-muted">Private to this browser. Export a backup anytime.</p>
           </div>
+          <button onClick={exportCsv} className="nav-item mt-2"><Download size={17} /><span>Export CSV</span></button>
           <button className="mt-4 flex w-full items-center gap-3 rounded-xl p-2 text-left hover:bg-panel">
             <CircleUserRound size={28} className="text-muted" />
             <span><b className="block text-sm">Personal ledger</b><small className="text-muted">Your workspace</small></span>
@@ -229,14 +286,26 @@ export default function Home() {
         <header className="sticky top-0 z-20 flex h-[68px] items-center justify-between border-b border-line/70 bg-canvas/90 px-4 backdrop-blur-xl sm:px-7 lg:px-10">
           <div className="lg:hidden"><Brand /></div>
           <div className="hidden lg:block">
-            <p className="text-sm text-muted">Monday, 28 July</p>
+            <p className="text-sm text-muted">{new Intl.DateTimeFormat("en-IN", { weekday: "long", day: "numeric", month: "long" }).format(new Date())}</p>
           </div>
           <div className="flex items-center gap-2">
             <button onClick={() => setSearchOpen(true)} className="search-trigger">
               <Search size={15} /><span className="hidden sm:inline">Search transactions</span>
               <kbd className="hidden sm:inline-flex"><Command size={11} /> K</kbd>
             </button>
-            <button className="icon-btn" aria-label="Filters"><SlidersHorizontal size={17} /></button>
+            <div className="relative">
+              <button onClick={() => setFiltersOpen((open) => !open)} className={`icon-btn ${filtersOpen || kindFilter !== "all" ? "active-filter" : ""}`} aria-label="Filter transactions" aria-expanded={filtersOpen}><SlidersHorizontal size={17} /></button>
+              {filtersOpen && (
+                <div className="filter-menu">
+                  <p>Show</p>
+                  {(["all", "expense", "income"] as const).map((kind) => (
+                    <button key={kind} onClick={() => { setKindFilter(kind); setFiltersOpen(false); }} className={kindFilter === kind ? "active" : ""}>
+                      {kind === "all" ? "All transactions" : kind === "expense" ? "Expenses only" : "Income only"}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
           </div>
         </header>
 
@@ -282,9 +351,9 @@ export default function Home() {
                 </div>
                 {visibleTransactions.length ? (
                   <div>
-                    {visibleTransactions.map((t, i) => <TransactionRow key={t.id} transaction={t} color={colors[categories.indexOf(t.category) % colors.length]} last={i === visibleTransactions.length - 1} />)}
+                    {visibleTransactions.map((t, i) => <TransactionRow key={t.id} transaction={t} color={colors[Math.max(0, categories.indexOf(t.category)) % colors.length]} last={i === visibleTransactions.length - 1} onDelete={deleteTransaction} />)}
                   </div>
-                ) : <div className="p-10 text-center text-sm text-muted">No transactions found.</div>}
+                ) : <EmptyState filtered={Boolean(search || kindFilter !== "all" || currency !== "ALL")} focus={() => inputRef.current?.focus()} />}
               </section>
               <SpendingCard categoryTotals={categoryTotals} />
             </div>
@@ -314,14 +383,14 @@ export default function Home() {
               <button onClick={() => setSearchOpen(false)} className="icon-btn"><X size={16} /></button>
             </div>
             <div className="max-h-[440px] overflow-y-auto">
-              {queryResults.slice(0, 8).map((t, i) => <TransactionRow key={t.id} transaction={t} color={colors[i % colors.length]} last={i === queryResults.length - 1} />)}
+              {queryResults.slice(0, 8).map((t, i) => <TransactionRow key={t.id} transaction={t} color={colors[i % colors.length]} last={i === queryResults.length - 1} onDelete={deleteTransaction} />)}
               {!queryResults.length && <div className="p-10 text-center text-sm text-muted">Nothing found. Try a title, category, or date phrase.</div>}
             </div>
             <div className="border-t border-line px-4 py-3 text-xs text-muted"><kbd>↵</kbd> open <span className="ml-4"><kbd>esc</kbd> close</span></div>
           </div>
         </div>
       )}
-      {toast && <div className="toast"><span className="h-2 w-2 rounded-full bg-lime" />{toast}</div>}
+      {toast && <div className="toast"><span className="h-2 w-2 rounded-full bg-lime" />{toast}{lastDeleted && <button onClick={undoDelete}>Undo</button>}</div>}
     </main>
   );
 }
@@ -361,13 +430,23 @@ function MetricCard({ label, values, detail, featured = false }: { label: string
   </article>;
 }
 
-function TransactionRow({ transaction: t, color, last }: { transaction: Transaction; color: string; last: boolean }) {
+function TransactionRow({ transaction: t, color, last, onDelete }: { transaction: Transaction; color: string; last: boolean; onDelete: (transaction: Transaction) => void }) {
   return <div className={`transaction-row ${last ? "last" : ""}`}>
     <span className="category-mark" style={{ background: `${color}16`, color }}>
       {t.kind === "income" ? <ArrowDownLeft size={18} /> : <ArrowUpRight size={18} />}
     </span>
     <div className="min-w-0 flex-1"><h3>{t.title}</h3><p><span className="truncate">{t.category}</span><i />{timeLabel(t.date)}</p></div>
     <div className="text-right"><b className={t.kind === "income" ? "income" : ""}>{t.kind === "income" ? "+" : "−"}{fmt(t.amount, t.currency)}</b><small>{t.currency}</small></div>
+    <button className="delete-btn" onClick={() => onDelete(t)} aria-label={`Delete ${t.title}`} title="Delete transaction"><Trash2 size={15} /></button>
+  </div>;
+}
+
+function EmptyState({ filtered, focus }: { filtered: boolean; focus: () => void }) {
+  return <div className="empty-state">
+    <span className="grid h-10 w-10 place-items-center rounded-xl bg-lime/10 text-lime"><WalletCards size={19} /></span>
+    <h3>{filtered ? "No matching transactions" : "Your ledger is ready"}</h3>
+    <p>{filtered ? "Change the search or filters to see more." : "Add your first expense or income above. Nothing fake has been added for you."}</p>
+    {!filtered && <button onClick={focus}>Add first transaction</button>}
   </div>;
 }
 
