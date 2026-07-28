@@ -6,11 +6,11 @@ export default function manifest(): MetadataRoute.Manifest {
   return {
     name: "Ledger Expense Tracker",
     short_name: "Ledger",
-    description: "Know where every dollar and rupee went.",
+    description: "A private, practical cash book for rupees and dollars.",
     start_url: "/",
     display: "standalone",
-    background_color: "#090a0c",
-    theme_color: "#090a0c",
+    background_color: "#f3f0e8",
+    theme_color: "#f3f0e8",
     icons: [
       { src: "/icon.svg", sizes: "any", type: "image/svg+xml", purpose: "maskable" },
     ],
