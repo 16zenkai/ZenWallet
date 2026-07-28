@@ -15,99 +15,29 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-
-type Currency = "INR" | "USD";
-type Kind = "expense" | "income";
-type Transaction = {
-  id: string;
-  amount: number;
-  currency: Currency;
-  kind: Kind;
-  title: string;
-  category: string;
-  date: string;
-};
-type Draft = Omit<Transaction, "id">;
-
-const STORAGE_KEY = "ledger-transactions";
-const PREF_KEY = "ledger-preferred-currency";
-const categories = ["Food & drink", "Transport", "Shopping", "Bills", "Subscriptions", "Home", "Health", "Work", "Income", "Other"];
-const categoryRules: [string, RegExp][] = [
-  ["Food & drink", /\b(food|lunch|dinner|breakfast|coffee|tea|pizza|burger|restaurant|cafe|grocery|groceries|swiggy|zomato)\b/i],
-  ["Transport", /\b(uber|ola|taxi|metro|bus|train|fuel|petrol|diesel|flight|parking)\b/i],
-  ["Subscriptions", /\b(netflix|spotify|youtube|prime|subscription|hosting|server|vps|domain|software|icloud)\b/i],
-  ["Bills", /\b(bill|electricity|water|gas|internet|wifi|mobile|recharge|insurance)\b/i],
-  ["Shopping", /\b(shop|shopping|clothes|shoes|amazon|flipkart|myntra)\b/i],
-  ["Home", /\b(rent|repair|furniture|cleaning|maid)\b/i],
-  ["Health", /\b(doctor|medicine|pharmacy|hospital|gym|health)\b/i],
-  ["Work", /\b(client|freelance|project|salary|invoice|office|business)\b/i],
-];
-
-function money(amount: number, currency: Currency) {
-  return new Intl.NumberFormat(currency === "INR" ? "en-IN" : "en-US", {
-    style: "currency",
-    currency,
-    maximumFractionDigits: amount % 1 ? 2 : 0,
-  }).format(amount);
-}
-
-function localDate(iso: string) {
-  return new Date(iso).toLocaleDateString("en-IN", { day: "2-digit", month: "short", year: "numeric" });
-}
-
-function inputDate(iso: string) {
-  const d = new Date(iso);
-  const offset = d.getTimezoneOffset();
-  return new Date(d.getTime() - offset * 60_000).toISOString().slice(0, 10);
-}
-
-function dateAtNoon(value: string) {
-  return new Date(`${value}T12:00:00`).toISOString();
-}
-
-function monthKey(date: Date) {
-  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}`;
-}
-
-function parseEntry(raw: string, defaultCurrency: Currency): Draft | null {
-  let text = raw.trim();
-  const match = text.match(/^([+-])?\s*([$₹])?\s*([\d,]+(?:\.\d{1,2})?)\s+(.+)$/);
-  if (!match) return null;
-
-  const [, sign, symbol, amountText] = match;
-  text = match[4].trim();
-  let date = new Date();
-  if (/\byesterday\b/i.test(text)) {
-    date.setDate(date.getDate() - 1);
-    text = text.replace(/\byesterday\b/gi, "").trim();
-  } else {
-    text = text.replace(/\btoday\b/gi, "").trim();
-  }
-
-  const explicitCategory = text.match(/#([\w& -]+)$/);
-  if (explicitCategory) text = text.slice(0, explicitCategory.index).trim();
-  if (!text) return null;
-
-  const amount = Number(amountText.replaceAll(",", ""));
-  if (!Number.isFinite(amount) || amount <= 0) return null;
-  const currency: Currency = symbol === "$" ? "USD" : symbol === "₹" ? "INR" : defaultCurrency;
-  const kind: Kind = sign === "+" ? "income" : "expense";
-  const learned = categoryRules.find(([, rule]) => rule.test(text))?.[0];
-  const category = explicitCategory?.[1].trim() || (kind === "income" ? "Income" : learned || "Other");
-
-  return {
-    amount,
-    currency,
-    kind,
-    title: text.charAt(0).toUpperCase() + text.slice(1),
-    category,
-    date: date.toISOString(),
-  };
-}
-
-function csvCell(value: string | number) {
-  return `"${String(value).replaceAll('"', '""')}"`;
-}
+import {
+  LEGACY_PREFERENCE_KEY,
+  LEGACY_STORAGE_KEY,
+  STANDARD_CATEGORIES,
+  STORAGE_KEY,
+  calculateCategoryTotals,
+  calculateTotals,
+  createCsv,
+  dateInputToIso,
+  formatLocalDate,
+  formatMoney,
+  getMonthKey,
+  mergeTransactions,
+  parseBackup,
+  parseEntry,
+  readStoredLedger,
+  serializeLedger,
+  toDateInputValue,
+  type Currency,
+  type Transaction,
+  type TransactionDraft,
+  type TransactionKind,
+} from "@/lib/ledger";
 
 export default function Home() {
   const [transactions, setTransactions] = useState<Transaction[]>([]);
@@ -116,36 +46,46 @@ export default function Home() {
   const [selectedMonth, setSelectedMonth] = useState(() => new Date());
   const [quickEntry, setQuickEntry] = useState("");
   const [search, setSearch] = useState("");
-  const [kindFilter, setKindFilter] = useState<"all" | Kind>("all");
+  const [kindFilter, setKindFilter] = useState<"all" | TransactionKind>("all");
   const [editing, setEditing] = useState<Transaction | "new" | null>(null);
   const [toast, setToast] = useState("");
   const [deleted, setDeleted] = useState<Transaction | null>(null);
   const [ready, setReady] = useState(false);
   const quickRef = useRef<HTMLInputElement>(null);
   const importRef = useRef<HTMLInputElement>(null);
+  const toastTimer = useRef<number | undefined>(undefined);
+  const deleteTimer = useRef<number | undefined>(undefined);
 
   useEffect(() => {
-    try {
-      const stored = JSON.parse(localStorage.getItem(STORAGE_KEY) || "[]");
-      if (Array.isArray(stored)) setTransactions(stored);
-      const pref = localStorage.getItem(PREF_KEY);
-      if (pref === "USD" || pref === "INR") {
-        setPreferredCurrency(pref);
-        setSelectedCurrency(pref);
-      }
-    } catch {}
+    const ledger = readStoredLedger(
+      localStorage.getItem(STORAGE_KEY),
+      localStorage.getItem(LEGACY_STORAGE_KEY),
+      localStorage.getItem(LEGACY_PREFERENCE_KEY),
+    );
+    setTransactions(ledger.transactions);
+    setPreferredCurrency(ledger.preferredCurrency);
+    setSelectedCurrency(ledger.preferredCurrency);
     setReady(true);
   }, []);
 
   useEffect(() => {
     if (!ready) return;
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(transactions));
-    localStorage.setItem(PREF_KEY, preferredCurrency);
+    try {
+      localStorage.setItem(STORAGE_KEY, serializeLedger(transactions, preferredCurrency));
+    } catch {
+      setToast("This browser could not save your latest change");
+    }
   }, [transactions, preferredCurrency, ready]);
 
-  const monthTransactions = useMemo(() => transactions.filter((t) =>
-    monthKey(new Date(t.date)) === monthKey(selectedMonth) && t.currency === selectedCurrency,
-  ), [transactions, selectedMonth, selectedCurrency]);
+  useEffect(() => () => {
+    window.clearTimeout(toastTimer.current);
+    window.clearTimeout(deleteTimer.current);
+  }, []);
+
+  const monthTransactions = useMemo(() => transactions
+    .filter((t) => getMonthKey(t.date) === getMonthKey(selectedMonth) && t.currency === selectedCurrency)
+    .sort((a, b) => b.date.localeCompare(a.date)),
+  [transactions, selectedMonth, selectedCurrency]);
 
   const visibleTransactions = useMemo(() => {
     const query = search.trim().toLowerCase();
@@ -155,28 +95,21 @@ export default function Home() {
     );
   }, [monthTransactions, search, kindFilter]);
 
-  const totals = useMemo(() => {
-    const income = monthTransactions.filter((t) => t.kind === "income").reduce((sum, t) => sum + t.amount, 0);
-    const spent = monthTransactions.filter((t) => t.kind === "expense").reduce((sum, t) => sum + t.amount, 0);
-    return { income, spent, net: income - spent };
-  }, [monthTransactions]);
+  const totals = useMemo(() => calculateTotals(monthTransactions), [monthTransactions]);
 
   const allTimeBalance = useMemo(() => transactions
     .filter((t) => t.currency === selectedCurrency)
     .reduce((sum, t) => sum + (t.kind === "income" ? t.amount : -t.amount), 0),
   [transactions, selectedCurrency]);
 
-  const categoryTotals = useMemo(() => {
-    const map = new Map<string, number>();
-    monthTransactions.filter((t) => t.kind === "expense").forEach((t) => map.set(t.category, (map.get(t.category) || 0) + t.amount));
-    return [...map.entries()].sort((a, b) => b[1] - a[1]);
-  }, [monthTransactions]);
+  const categoryTotals = useMemo(() => calculateCategoryTotals(monthTransactions), [monthTransactions]);
 
   const parsed = parseEntry(quickEntry, preferredCurrency);
 
   function flash(message: string) {
+    window.clearTimeout(toastTimer.current);
     setToast(message);
-    window.setTimeout(() => setToast(""), 2600);
+    toastTimer.current = window.setTimeout(() => setToast(""), 2600);
   }
 
   function addQuick() {
@@ -194,7 +127,7 @@ export default function Home() {
     quickRef.current?.focus();
   }
 
-  function saveDraft(draft: Draft) {
+  function saveDraft(draft: TransactionDraft) {
     if (editing && editing !== "new") {
       setTransactions((current) => current.map((t) => t.id === editing.id ? { ...draft, id: editing.id } : t));
       flash("Transaction updated");
@@ -208,14 +141,17 @@ export default function Home() {
   }
 
   function remove(transaction: Transaction) {
+    window.clearTimeout(toastTimer.current);
+    window.clearTimeout(deleteTimer.current);
     setTransactions((current) => current.filter((t) => t.id !== transaction.id));
     setDeleted(transaction);
     setToast(`${transaction.title} deleted`);
-    window.setTimeout(() => { setDeleted(null); setToast(""); }, 5000);
+    deleteTimer.current = window.setTimeout(() => { setDeleted(null); setToast(""); }, 5000);
   }
 
   function undo() {
     if (!deleted) return;
+    window.clearTimeout(deleteTimer.current);
     setTransactions((current) => [deleted, ...current]);
     setDeleted(null);
     flash("Transaction restored");
@@ -235,35 +171,25 @@ export default function Home() {
   }
 
   function exportCsv() {
-    const rows = [
-      ["Date", "Type", "Title", "Category", "Amount", "Currency"],
-      ...transactions.map((t) => [t.date, t.kind, t.title, t.category, t.amount, t.currency]),
-    ];
-    download(`ledger-${inputDate(new Date().toISOString())}.csv`, rows.map((row) => row.map(csvCell).join(",")).join("\n"), "text/csv");
+    download(`ledger-${toDateInputValue(new Date().toISOString())}.csv`, createCsv(transactions), "text/csv;charset=utf-8");
   }
 
   function exportBackup() {
-    download(`ledger-backup-${inputDate(new Date().toISOString())}.json`, JSON.stringify({ version: 1, exportedAt: new Date().toISOString(), transactions }, null, 2), "application/json");
+    download(
+      `ledger-backup-${toDateInputValue(new Date().toISOString())}.json`,
+      serializeLedger(transactions, preferredCurrency),
+      "application/json",
+    );
   }
 
   async function importBackup(file: File) {
-    try {
-      const data = JSON.parse(await file.text());
-      const incoming = Array.isArray(data) ? data : data.transactions;
-      if (!Array.isArray(incoming)) throw new Error();
-      const valid = incoming.filter((t): t is Transaction =>
-        typeof t.id === "string" && typeof t.title === "string" && typeof t.amount === "number"
-        && ["USD", "INR"].includes(t.currency) && ["income", "expense"].includes(t.kind),
-      );
-      setTransactions((current) => {
-        const merged = new Map(current.map((t) => [t.id, t]));
-        valid.forEach((t) => merged.set(t.id, t));
-        return [...merged.values()].sort((a, b) => b.date.localeCompare(a.date));
-      });
-      flash(`${valid.length} records imported`);
-    } catch {
+    const incoming = parseBackup(await file.text());
+    if (!incoming) {
       flash("That backup file is not valid");
+      return;
     }
+    setTransactions((current) => mergeTransactions(current, incoming));
+    flash(`${incoming.length} records imported`);
   }
 
   return (
@@ -274,7 +200,17 @@ export default function Home() {
           <span className="save-state"><i />Saved locally</span>
           <button className="utility-button" onClick={() => importRef.current?.click()}><FileUp size={14} />Restore</button>
           <button className="utility-button" onClick={exportBackup}><Download size={14} />Backup</button>
-          <input ref={importRef} className="sr-only" type="file" accept=".json,application/json" onChange={(e) => e.target.files?.[0] && importBackup(e.target.files[0])} />
+          <input
+            ref={importRef}
+            className="sr-only"
+            type="file"
+            accept=".json,application/json"
+            onChange={(event) => {
+              const file = event.currentTarget.files?.[0];
+              if (file) void importBackup(file);
+              event.currentTarget.value = "";
+            }}
+          />
         </div>
       </header>
 
@@ -303,7 +239,7 @@ export default function Home() {
           </div>
           <div className="parse-line">
             {parsed ? (
-              <><b>{parsed.kind}</b><span>{money(parsed.amount, parsed.currency)}</span><span>{parsed.category}</span><span>{localDate(parsed.date)}</span></>
+              <><b>{parsed.kind}</b><span>{formatMoney(parsed.amount, parsed.currency)}</span><span>{parsed.category}</span><span>{formatLocalDate(parsed.date)}</span></>
             ) : (
               <span>No symbol means {preferredCurrency}. Use + for income, “yesterday” for date, or #category.</span>
             )}
@@ -328,11 +264,11 @@ export default function Home() {
         <section className="numbers-grid">
           <article className="balance-block">
             <p>Available balance <span>all time</span></p>
-            <strong className={allTimeBalance < 0 ? "negative" : ""}>{money(allTimeBalance, selectedCurrency)}</strong>
+            <strong className={allTimeBalance < 0 ? "negative" : ""}>{formatMoney(allTimeBalance, selectedCurrency)}</strong>
           </article>
-          <article><p>Money in</p><strong>{money(totals.income, selectedCurrency)}</strong><small><ArrowDown size={13} /> this month</small></article>
-          <article><p>Money out</p><strong>{money(totals.spent, selectedCurrency)}</strong><small><ArrowUp size={13} /> this month</small></article>
-          <article><p>Net movement</p><strong className={totals.net < 0 ? "negative" : ""}>{money(totals.net, selectedCurrency)}</strong><small>{totals.net >= 0 ? "You kept more than you spent" : "You spent more than came in"}</small></article>
+          <article><p>Money in</p><strong>{formatMoney(totals.income, selectedCurrency)}</strong><small><ArrowDown size={13} /> this month</small></article>
+          <article><p>Money out</p><strong>{formatMoney(totals.spent, selectedCurrency)}</strong><small><ArrowUp size={13} /> this month</small></article>
+          <article><p>Net movement</p><strong className={totals.net < 0 ? "negative" : ""}>{formatMoney(totals.net, selectedCurrency)}</strong><small>{totals.net >= 0 ? "You kept more than you spent" : "You spent more than came in"}</small></article>
         </section>
 
         <div className="content-grid">
@@ -343,7 +279,7 @@ export default function Home() {
             </div>
             <div className="table-tools">
               <label><Search size={15} /><input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search entries" /></label>
-              <select value={kindFilter} onChange={(e) => setKindFilter(e.target.value as "all" | Kind)} aria-label="Filter transaction type">
+              <select value={kindFilter} onChange={(e) => setKindFilter(e.target.value as "all" | TransactionKind)} aria-label="Filter transaction type">
                 <option value="all">All types</option>
                 <option value="expense">Expenses</option>
                 <option value="income">Income</option>
@@ -355,7 +291,7 @@ export default function Home() {
                   <time dateTime={transaction.date}><b>{new Date(transaction.date).getDate()}</b>{new Date(transaction.date).toLocaleDateString("en-IN", { month: "short" })}</time>
                   <div className="transaction-copy"><strong>{transaction.title}</strong><span>{transaction.category}</span></div>
                   <div className={`transaction-amount ${transaction.kind}`}>
-                    <strong>{transaction.kind === "income" ? "+" : "−"}{money(transaction.amount, transaction.currency)}</strong>
+                    <strong>{transaction.kind === "income" ? "+" : "−"}{formatMoney(transaction.amount, transaction.currency)}</strong>
                     <span>{transaction.kind}</span>
                   </div>
                   <div className="row-actions">
@@ -381,7 +317,7 @@ export default function Home() {
                 {categoryTotals.map(([category, amount], index) => (
                   <div className="category-row" key={category}>
                     <div><span>{String(index + 1).padStart(2, "0")}</span><strong>{category}</strong></div>
-                    <b>{money(amount, selectedCurrency)}</b>
+                    <b>{formatMoney(amount, selectedCurrency)}</b>
                     <i><em style={{ width: `${(amount / categoryTotals[0][1]) * 100}%` }} /></i>
                   </div>
                 ))}
@@ -392,7 +328,7 @@ export default function Home() {
       </div>
 
       {editing && <EntryDialog transaction={editing === "new" ? null : editing} defaultCurrency={preferredCurrency} onClose={() => setEditing(null)} onSave={saveDraft} />}
-      {toast && <div className="toast-note">{toast}{deleted && <button onClick={undo}>Undo</button>}</div>}
+      {toast && <div className="toast-note" role="status" aria-live="polite">{toast}{deleted && <button onClick={undo}>Undo</button>}</div>}
     </main>
   );
 }
@@ -401,26 +337,34 @@ function EntryDialog({ transaction, defaultCurrency, onClose, onSave }: {
   transaction: Transaction | null;
   defaultCurrency: Currency;
   onClose: () => void;
-  onSave: (draft: Draft) => void;
+  onSave: (draft: TransactionDraft) => void;
 }) {
-  const [kind, setKind] = useState<Kind>(transaction?.kind || "expense");
+  const [kind, setKind] = useState<TransactionKind>(transaction?.kind || "expense");
   const [amount, setAmount] = useState(transaction?.amount.toString() || "");
   const [currency, setCurrency] = useState<Currency>(transaction?.currency || defaultCurrency);
   const [title, setTitle] = useState(transaction?.title || "");
   const [category, setCategory] = useState(transaction?.category || (transaction?.kind === "income" ? "Income" : "Other"));
-  const [date, setDate] = useState(inputDate(transaction?.date || new Date().toISOString()));
+  const [date, setDate] = useState(toDateInputValue(transaction?.date || new Date().toISOString()));
   const valid = Number(amount) > 0 && title.trim() && date;
+
+  useEffect(() => {
+    function closeOnEscape(event: KeyboardEvent) {
+      if (event.key === "Escape") onClose();
+    }
+    window.addEventListener("keydown", closeOnEscape);
+    return () => window.removeEventListener("keydown", closeOnEscape);
+  }, [onClose]);
 
   function submit(e: React.FormEvent) {
     e.preventDefault();
     if (!valid) return;
-    onSave({ kind, amount: Number(amount), currency, title: title.trim(), category, date: dateAtNoon(date) });
+    onSave({ kind, amount: Number(amount), currency, title: title.trim(), category, date: dateInputToIso(date) });
   }
 
   return (
     <div className="dialog-backdrop" onMouseDown={onClose}>
-      <form className="entry-dialog" onSubmit={submit} onMouseDown={(e) => e.stopPropagation()}>
-        <div className="dialog-head"><div><p className="kicker">{transaction ? "Edit record" : "New record"}</p><h2>{transaction ? "Correct the entry" : "Add an entry"}</h2></div><button type="button" onClick={onClose}><X size={18} /></button></div>
+      <form className="entry-dialog" role="dialog" aria-modal="true" aria-labelledby="entry-dialog-title" onSubmit={submit} onMouseDown={(e) => e.stopPropagation()}>
+        <div className="dialog-head"><div><p className="kicker">{transaction ? "Edit record" : "New record"}</p><h2 id="entry-dialog-title">{transaction ? "Correct the entry" : "Add an entry"}</h2></div><button type="button" onClick={onClose} aria-label="Close entry form"><X size={18} /></button></div>
         <div className="kind-switch">
           <button type="button" className={kind === "expense" ? "active" : ""} onClick={() => setKind("expense")}>Expense</button>
           <button type="button" className={kind === "income" ? "active" : ""} onClick={() => { setKind("income"); if (category === "Other") setCategory("Income"); }}>Income</button>
@@ -428,7 +372,7 @@ function EntryDialog({ transaction, defaultCurrency, onClose, onSave }: {
         <div className="form-grid">
           <label className="amount-field"><span>Amount</span><div><select value={currency} onChange={(e) => setCurrency(e.target.value as Currency)}><option>INR</option><option>USD</option></select><input autoFocus inputMode="decimal" value={amount} onChange={(e) => setAmount(e.target.value)} placeholder="0" /></div></label>
           <label><span>Description</span><input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="What was this for?" /></label>
-          <label><span>Category</span><select value={category} onChange={(e) => setCategory(e.target.value)}>{[...new Set([...categories, category])].map((item) => <option key={item}>{item}</option>)}</select></label>
+          <label><span>Category</span><select value={category} onChange={(e) => setCategory(e.target.value)}>{[...new Set([...STANDARD_CATEGORIES, category])].map((item) => <option key={item}>{item}</option>)}</select></label>
           <label><span>Date</span><input type="date" value={date} onChange={(e) => setDate(e.target.value)} /></label>
         </div>
         <div className="dialog-actions"><button type="button" onClick={onClose}>Cancel</button><button className="primary-button" disabled={!valid}>Save entry</button></div>
