@@ -13,15 +13,28 @@ export type Transaction = {
 
 export type TransactionDraft = Omit<Transaction, "id">;
 
+export type BalanceBaseline = {
+  amount: number;
+  asOf: string;
+};
+
+export type BalanceBaselines = Record<Currency, BalanceBaseline>;
+
 export type LedgerData = {
-  version: 2;
+  version: 3;
   transactions: Transaction[];
   preferredCurrency: Currency;
+  balances: BalanceBaselines;
 };
 
 export const STORAGE_KEY = "ledger-data";
 export const LEGACY_STORAGE_KEY = "ledger-transactions";
 export const LEGACY_PREFERENCE_KEY = "ledger-preferred-currency";
+const INITIAL_BALANCE_DATE = "1970-01-01T00:00:00.000Z";
+
+export function userStorageKey(userId: string) {
+  return `${STORAGE_KEY}:user:${encodeURIComponent(userId)}`;
+}
 
 export const STANDARD_CATEGORIES = [
   "Food & drink",
@@ -35,6 +48,13 @@ export const STANDARD_CATEGORIES = [
   "Income",
   "Other",
 ] as const;
+
+export function createDefaultBalances(): BalanceBaselines {
+  return {
+    INR: { amount: 0, asOf: INITIAL_BALANCE_DATE },
+    USD: { amount: 0, asOf: INITIAL_BALANCE_DATE },
+  };
+}
 
 const categoryRules: [string, RegExp][] = [
   ["Food & drink", /\b(food|lunch|dinner|breakfast|coffee|tea|pizza|burger|restaurant|cafe|grocery|groceries|swiggy|zomato)\b/i],
@@ -76,11 +96,11 @@ export function getMonthKey(date: Date | string) {
 
 export function parseEntry(raw: string, defaultCurrency: Currency, now = new Date()): TransactionDraft | null {
   let text = raw.trim();
-  const match = text.match(/^([+-])?\s*([$₹])?\s*([\d,]+(?:\.\d{1,2})?)\s+(.+)$/);
+  const match = text.match(/^([+-])?\s*(?:(rs|inr|₹|\$)\s*)?([\d,]+(?:\.\d{1,2})?)\s*(?:(rs|inr|₹|\$)\s*)?\s+(.+)$/i);
   if (!match) return null;
 
-  const [, sign, symbol, amountText] = match;
-  text = match[4].trim();
+  const [, sign, prefix, amountText, suffix] = match;
+  text = match[5].trim();
   const occurredAt = new Date(now);
 
   if (/\byesterday\b/i.test(text)) {
@@ -97,7 +117,11 @@ export function parseEntry(raw: string, defaultCurrency: Currency, now = new Dat
   const amount = Number(amountText.replaceAll(",", ""));
   if (!Number.isFinite(amount) || amount <= 0) return null;
 
-  const currency: Currency = symbol === "$" ? "USD" : symbol === "₹" ? "INR" : defaultCurrency;
+  const normalizedPrefix = prefix?.toLowerCase();
+  const normalizedSuffix = suffix?.toLowerCase();
+  if (normalizedPrefix && normalizedSuffix && normalizedPrefix !== normalizedSuffix) return null;
+  const marker = normalizedPrefix || normalizedSuffix;
+  const currency: Currency = marker === "$" ? "USD" : marker ? "INR" : defaultCurrency;
   const kind: TransactionKind = sign === "+" ? "income" : "expense";
   const inferredCategory = categoryRules.find(([, rule]) => rule.test(text))?.[0];
   const category = explicitCategory?.[1].trim() || (kind === "income" ? "Income" : inferredCategory || "Other");
@@ -139,11 +163,16 @@ export function readStoredLedger(
 
   try {
     const current = JSON.parse(currentValue || "null");
-    if (current?.version === 2 && Array.isArray(current.transactions)) {
+    if ((current?.version === 2 || current?.version === 3) && Array.isArray(current.transactions)) {
+      const fallbackBalances = createDefaultBalances();
+      const balances = current.version === 3 && isBalanceBaselines(current.balances)
+        ? current.balances
+        : fallbackBalances;
       return {
-        version: 2,
+        version: 3,
         transactions: current.transactions.filter(isTransaction),
         preferredCurrency: current.preferredCurrency === "USD" ? "USD" : "INR",
+        balances,
       };
     }
   } catch {}
@@ -151,17 +180,31 @@ export function readStoredLedger(
   try {
     const legacy = JSON.parse(legacyTransactions || "[]");
     return {
-      version: 2,
+      version: 3,
       transactions: Array.isArray(legacy) ? legacy.filter(isTransaction) : [],
       preferredCurrency: fallbackCurrency,
+      balances: createDefaultBalances(),
     };
   } catch {
-    return { version: 2, transactions: [], preferredCurrency: fallbackCurrency };
+    return { version: 3, transactions: [], preferredCurrency: fallbackCurrency, balances: createDefaultBalances() };
   }
 }
 
-export function serializeLedger(transactions: Transaction[], preferredCurrency: Currency) {
-  const data: LedgerData = { version: 2, transactions, preferredCurrency };
+function isBalanceBaselines(value: unknown): value is BalanceBaselines {
+  if (!value || typeof value !== "object") return false;
+  const balances = value as Partial<BalanceBaselines>;
+  return (["INR", "USD"] as const).every((currency) => {
+    const balance = balances[currency];
+    return Boolean(balance)
+      && typeof balance?.amount === "number"
+      && Number.isFinite(balance.amount)
+      && typeof balance.asOf === "string"
+      && Number.isFinite(Date.parse(balance.asOf));
+  });
+}
+
+export function serializeLedger(transactions: Transaction[], preferredCurrency: Currency, balances = createDefaultBalances()) {
+  const data: LedgerData = { version: 3, transactions, preferredCurrency, balances };
   return JSON.stringify(data);
 }
 
@@ -194,6 +237,19 @@ export function calculateCategoryTotals(transactions: Transaction[]) {
     .filter((transaction) => transaction.kind === "expense")
     .forEach((transaction) => totals.set(transaction.category, (totals.get(transaction.category) || 0) + transaction.amount));
   return [...totals.entries()].sort((a, b) => b[1] - a[1]);
+}
+
+export function calculateAvailableBalance(
+  transactions: Transaction[],
+  currency: Currency,
+  baseline: BalanceBaseline,
+) {
+  return transactions
+    .filter((transaction) => transaction.currency === currency && transaction.date > baseline.asOf)
+    .reduce(
+      (balance, transaction) => balance + (transaction.kind === "income" ? transaction.amount : -transaction.amount),
+      baseline.amount,
+    );
 }
 
 function safeCsvValue(value: string | number) {

@@ -21,8 +21,18 @@ create table public.transactions (
   created_at timestamptz not null default now()
 );
 
+create table public.account_balances (
+  user_id uuid not null references auth.users(id) on delete cascade,
+  currency text not null check (currency in ('USD', 'INR')),
+  amount numeric(14,2) not null default 0,
+  as_of timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  primary key (user_id, currency)
+);
+
 alter table public.categories enable row level security;
 alter table public.transactions enable row level security;
+alter table public.account_balances enable row level security;
 
 create policy "Users manage their categories"
 on public.categories for all using (auth.uid() = user_id)
@@ -30,6 +40,10 @@ with check (auth.uid() = user_id);
 
 create policy "Users manage their transactions"
 on public.transactions for all using (auth.uid() = user_id)
+with check (auth.uid() = user_id);
+
+create policy "Users manage their account balances"
+on public.account_balances for all using (auth.uid() = user_id)
 with check (auth.uid() = user_id);
 
 create index transactions_user_date_idx

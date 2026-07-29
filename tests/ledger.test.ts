@@ -2,12 +2,14 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   calculateCategoryTotals,
+  calculateAvailableBalance,
   calculateTotals,
   createCsv,
   mergeTransactions,
   parseBackup,
   parseEntry,
   readStoredLedger,
+  userStorageKey,
   type Transaction,
 } from "../lib/ledger.ts";
 
@@ -46,6 +48,14 @@ test("symbols and signs override currency and transaction type", () => {
   assert.equal(result?.category, "Income");
 });
 
+test("currency markers work before or after the amount", () => {
+  assert.equal(parseEntry("rs100 chai", "USD", fixedNow)?.currency, "INR");
+  assert.equal(parseEntry("100rs chai", "USD", fixedNow)?.currency, "INR");
+  assert.equal(parseEntry("inr 100 chai", "USD", fixedNow)?.currency, "INR");
+  assert.equal(parseEntry("$10 hosting", "INR", fixedNow)?.currency, "USD");
+  assert.equal(parseEntry("10$ hosting", "INR", fixedNow)?.currency, "USD");
+});
+
 test("relative dates and explicit categories are parsed without polluting the title", () => {
   const result = parseEntry("₹99 coffee yesterday #Team meals", "USD", fixedNow);
   assert.equal(result?.title, "Coffee");
@@ -74,9 +84,25 @@ test("totals and categories only use valid arithmetic within the supplied set", 
 test("stored data migration drops malformed records and preserves preference", () => {
   const valid = transaction();
   const ledger = readStoredLedger(null, JSON.stringify([valid, { id: "broken" }]), "USD");
-  assert.equal(ledger.version, 2);
+  assert.equal(ledger.version, 3);
   assert.equal(ledger.preferredCurrency, "USD");
   assert.deepEqual(ledger.transactions, [valid]);
+});
+
+test("local caches are namespaced per authenticated user", () => {
+  assert.equal(userStorageKey("user-a"), "ledger-data:user:user-a");
+  assert.notEqual(userStorageKey("user-a"), userStorageKey("user-b"));
+});
+
+test("current balances use a baseline and only apply later entries", () => {
+  const baseline = { amount: 10_000, asOf: "2026-07-15T00:00:00.000Z" };
+  const entries = [
+    transaction({ id: "old", amount: 999, date: "2026-07-10T00:00:00.000Z" }),
+    transaction({ id: "expense", amount: 250, date: "2026-07-20T00:00:00.000Z" }),
+    transaction({ id: "income", amount: 1000, kind: "income", date: "2026-07-21T00:00:00.000Z" }),
+    transaction({ id: "usd", amount: 50, currency: "USD", date: "2026-07-22T00:00:00.000Z" }),
+  ];
+  assert.equal(calculateAvailableBalance(entries, "INR", baseline), 10_750);
 });
 
 test("backups validate records and merge by stable id", () => {

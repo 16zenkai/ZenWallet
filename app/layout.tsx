@@ -7,18 +7,18 @@ const inter = Inter({ subsets: ["latin"], variable: "--font-inter" });
 const manrope = Manrope({ subsets: ["latin"], variable: "--font-manrope" });
 
 export const metadata: Metadata = {
-  title: "Ledger — Personal cash book",
-  description: "A private, practical cash book for rupees and dollars.",
-  applicationName: "Ledger",
+  title: "ZenWallet",
+  description: "A private cash book for rupees, dollars, and crypto balances.",
+  applicationName: "ZenWallet",
   manifest: "/manifest.webmanifest",
-  appleWebApp: { capable: true, statusBarStyle: "black-translucent", title: "Ledger" },
+  appleWebApp: { capable: true, statusBarStyle: "black-translucent", title: "ZenWallet" },
 };
 
 export const viewport: Viewport = {
   width: "device-width",
   initialScale: 1,
   maximumScale: 1,
-  themeColor: "#f3f0e8",
+  themeColor: "#0b0f0d",
 };
 
 export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {
